@@ -384,6 +384,7 @@
       display: flex;
       flex-direction: column;
       gap: 18px;
+      transition: filter 0.18s ease;
     }
     .main-area.exam-blurred {
       filter: blur(8px);
@@ -393,6 +394,28 @@
     .exam-protected {
       -webkit-user-select: none;
       user-select: none;
+    }
+    .proctor-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 22px;
+      transform: translateX(-50%);
+      z-index: 80;
+      background: rgba(30, 42, 69, 0.95);
+      color: #ffffff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      box-shadow: 0 10px 26px rgba(15, 23, 30, 0.28);
+      max-width: calc(100% - 32px);
+      text-align: center;
+      pointer-events: none;
+    }
+    @media print {
+      body.exam-active-protected #dashboard {
+        display: none !important;
+      }
     }
 
     /* Soft advisory banner (e.g. narrow/split window reminder) */
@@ -957,6 +980,9 @@
       gap: 14px;
     }
     .modal-box.modal-wide { max-width: 960px; }
+    #modal-warning { z-index: 75; }
+    .modal-box.warn-amber { border-top: 5px solid #d97706; }
+    .modal-box.warn-danger { border-top: 5px solid var(--wrong); }
     .modal-head {
       display: flex;
       align-items: flex-start;
@@ -1136,6 +1162,7 @@
 <body>
   <!-- LIVE ANNOUNCER -->
   <div id="live-status" class="sr-only" aria-live="polite"></div>
+  <div id="proctor-toast" class="proctor-toast hidden" role="status" aria-live="polite"></div>
 
   <!-- LOGIN SCREEN -->
   <main id="login-screen" class="login-backdrop">
@@ -1254,7 +1281,7 @@
         <div class="exam-head-right">
           <div id="timer-display" class="timer-pill" role="timer" aria-label="Thời gian còn lại">
             <span aria-hidden="true">⏱</span>
-            <span id="timer-text">20:00</span>
+            <span id="timer-text">15:00</span>
           </div>
           <button id="btn-open-teacher-head" type="button" class="btn btn-ghost-white" aria-label="Mở khu vực giáo viên">
             Giáo viên
@@ -1499,7 +1526,7 @@
         "Bài 12: Dây chuyền sản xuất tự động với sự tham gia của robot",
         "Bài 13: Tự động hóa quá trình sản xuất dưới tác động của CMCN lần thứ 4"
       ],
-      minutes: 20,
+      minutes: 15,
       warnMinutes: 5,
       classSizes: {}, // Để trống để nhận mọi lớp (STT 1–99). VD giới hạn lớp: {"11A1": 42, "11A2": 40}
       codes: Array.from({ length: 12 }, (_, i) => String(101 + i)),
@@ -1514,7 +1541,7 @@
       shuffleStatements: true,
       maxWarnings: 3, // Cảnh báo & tạm khóa lần 1 và 2, tự nộp ở lần 3; đặt 0 để tắt giám sát
       allowRetake: false,
-      review: "status", // "status" | "solutions" | "score"
+      review: "none", // "none" (ẩn điểm & đúng/sai) | "score" | "status" | "solutions"
       teacherPin: "123456", // Mật khẩu cố định để truy cập Khu vực giáo viên (để trống nếu muốn tự đặt cục bộ)
       sheetsUrl: "https://script.google.com/macros/s/AKfycbyhOVcWtAYWvtH0_h89W4hp4Jq84UEUusOCdoSVzF-aICNPKH2C-qsLw4rRYrFOhrFJ/exec" // Đã gắn cố định để thu bài tập trung trên mọi thiết bị học sinh
     };
@@ -2727,9 +2754,16 @@ function doPost(e) {
       startedMsLocal: 0,
       isAway: false,
       lastLeaveAt: 0,
+      proctorGraceUntil: 0,
+      fsGraceUntil: 0,
+      returnGraceUntil: 0,
       warningModalOpen: false,
-      fullscreenEntered: false,
+      returnedSinceWarning: false,
+      fullscreenEnforced: false,
+      fullscreenActive: false,
       exitingFullscreenProgrammatically: false,
+      blurCheckTimer: null,
+      proctorToastTimer: null,
       // Kiểm tra cửa sổ thu hẹp (không phạt nhầm)
       lastOrientation: null,
       lastViewportW: window.innerWidth,
@@ -2750,6 +2784,7 @@ function doPost(e) {
     const $ = id => document.getElementById(id);
     const els = {
       liveStatus: $("live-status"),
+      proctorToast: $("proctor-toast"),
       loginScreen: $("login-screen"),
       loginTitle: $("login-title"),
       loginSubtitle: $("login-subtitle"),
@@ -2802,6 +2837,7 @@ function doPost(e) {
       btnConfirmSubmitOk: $("btn-confirm-submit-ok"),
 
       modalWarning: $("modal-warning"),
+      warningModalBox: $("modal-warning").querySelector(".modal-box"),
       warningTitle: $("warning-title"),
       warningBody: $("warning-body"),
       btnWarningContinue: $("btn-warning-continue"),
@@ -2881,8 +2917,15 @@ function doPost(e) {
       });
 
       if (cfg.maxWarnings > 0) {
+        const blindNote = cfg.review === "none"
+          ? " Sau khi nộp bài, điểm số và đáp án đúng/sai sẽ được ẩn và gửi trực tiếp về giáo viên."
+          : "";
         els.loginRulesBox.textContent =
-          `Quy chế làm bài: Không chuyển tab, thu nhỏ cửa sổ hoặc thoát toàn màn hình khi đang làm bài. Hệ thống cảnh báo và tạm khóa ở lần 1–${cfg.maxWarnings - 1}, tự động nộp bài ở lần thứ ${cfg.maxWarnings}. (Lưu ý: giám sát chỉ hoạt động trong phạm vi trình duyệt.)`;
+          `Quy chế làm bài: Không chuyển tab, chuyển cửa sổ ứng dụng hoặc thoát toàn màn hình khi đang làm bài. Hệ thống cảnh báo và tạm khóa ở lần 1–${cfg.maxWarnings - 1}, tự động nộp bài ở lần thứ ${cfg.maxWarnings}.${blindNote}`;
+        els.loginRulesBox.classList.remove("hidden");
+      } else if (cfg.review === "none") {
+        els.loginRulesBox.textContent =
+          "Lưu ý: Sau khi nộp bài, điểm số và đáp án đúng/sai sẽ được ẩn và gửi trực tiếp về giáo viên.";
         els.loginRulesBox.classList.remove("hidden");
       } else {
         els.loginRulesBox.classList.add("hidden");
@@ -3009,6 +3052,8 @@ function doPost(e) {
         answers: { mc: {}, tf: {} },
         warnings: 0,
         warningLog: [],
+        pendingWarning: null,
+        usedFullscreen: false,
         submitted: false,
         submittedAt: null,
         submitReason: null,
@@ -3019,27 +3064,82 @@ function doPost(e) {
       return attempt;
     }
 
+    function isFullscreenNow() {
+      return Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement);
+    }
+
+    function clearBlurCheckTimer() {
+      if (state.blurCheckTimer) {
+        clearTimeout(state.blurCheckTimer);
+        state.blurCheckTimer = null;
+      }
+    }
+
+    function showProctorToast(msg) {
+      if (!els.proctorToast) return;
+      clearTimeout(state.proctorToastTimer);
+      els.proctorToast.textContent = msg;
+      els.proctorToast.classList.remove("hidden");
+      state.proctorToastTimer = setTimeout(() => {
+        els.proctorToast.classList.add("hidden");
+      }, 2200);
+    }
+
+    function resetProctorState() {
+      clearBlurCheckTimer();
+      clearTimeout(state.resizeTimer);
+      clearTimeout(state.proctorToastTimer);
+      state.isAway = false;
+      state.lastLeaveAt = 0;
+      state.proctorGraceUntil = 0;
+      state.fsGraceUntil = 0;
+      state.returnGraceUntil = 0;
+      state.warningModalOpen = false;
+      state.returnedSinceWarning = false;
+      state.fullscreenEnforced = false;
+      state.fullscreenActive = isFullscreenNow();
+      state.advisoryDismissed = false;
+      els.modalWarning.classList.add("hidden");
+      els.examMain.classList.remove("exam-blurred", "exam-protected");
+      els.viewportAdvisory.classList.add("hidden");
+      if (els.proctorToast) els.proctorToast.classList.add("hidden");
+      document.body.classList.remove("exam-active-protected");
+    }
+
     function requestFullscreenSafe() {
       if (cfg.maxWarnings <= 0) return;
       const el = document.documentElement;
       const fn = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
       if (typeof fn === "function") {
+        state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 900);
         try {
           const p = fn.call(el);
           if (p && typeof p.then === "function") {
-            p.then(() => { state.fullscreenEntered = true; }).catch(() => {});
-          } else {
-            state.fullscreenEntered = true;
+            p.then(() => {
+              state.fullscreenActive = true;
+              state.fullscreenEnforced = true;
+              if (state.attempt && !state.attempt.submitted) {
+                state.attempt.usedFullscreen = true;
+                safeSet(KEYS.active, state.attempt);
+              }
+            }).catch(() => {});
+          } else if (isFullscreenNow()) {
+            state.fullscreenActive = true;
+            state.fullscreenEnforced = true;
           }
         } catch (e) { /* trình duyệt từ chối hoặc không hỗ trợ */ }
       }
     }
 
     function exitFullscreenSafe() {
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-      if (!fsEl) return;
+      if (!isFullscreenNow()) {
+        state.fullscreenActive = false;
+        return;
+      }
       state.exitingFullscreenProgrammatically = true;
-      const fn = document.exitFullscreen || document.webkitExitFullscreen;
+      state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 700);
+      state.fullscreenActive = false;
+      const fn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
       if (typeof fn === "function") {
         try {
           const p = fn.call(document);
@@ -3051,21 +3151,34 @@ function doPost(e) {
         } catch (e) {
           state.exitingFullscreenProgrammatically = false;
         }
+      } else {
+        state.exitingFullscreenProgrammatically = false;
       }
     }
 
     function openAttempt(attempt, isFreshStart) {
+      resetProctorState();
+      // Đảm bảo lượt phục hồi chưa nộp không vượt quá thời lượng cấu hình mới
+      if (!attempt.submitted && typeof attempt.startedAt === "number") {
+        const maxDeadline = attempt.startedAt + cfg.minutes * 60000;
+        if (!attempt.deadline || attempt.deadline > maxDeadline) {
+          attempt.deadline = maxDeadline;
+          safeSet(KEYS.active, attempt);
+        }
+      }
+
       state.attempt = attempt;
       state.displayQuestions = materializeDisplayQuestions(attempt);
       state.filter = "all";
-      state.startedMsLocal = Date.now();
-      state.isAway = false;
-      state.lastLeaveAt = 0;
-      state.warningModalOpen = false;
-      state.fullscreenEntered = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-      state.advisoryDismissed = false;
+      const now = Date.now();
+      state.startedMsLocal = now;
+      state.proctorGraceUntil = now + 1200;
+      state.fullscreenActive = isFullscreenNow();
+      state.fullscreenEnforced = Boolean(attempt.usedFullscreen || state.fullscreenActive);
+      state.lastViewportW = window.innerWidth;
+      state.lastViewportH = window.innerHeight;
+      state.lastOrientation = window.innerWidth >= window.innerHeight ? "landscape" : "portrait";
       state.lastSaveError = null;
-      els.viewportAdvisory.classList.add("hidden");
 
       els.loginScreen.classList.add("hidden");
       els.dashboard.classList.remove("hidden");
@@ -3079,13 +3192,16 @@ function doPost(e) {
 
       if (attempt.submitted) {
         els.examMain.classList.remove("exam-protected");
+        document.body.classList.remove("exam-active-protected");
         renderResultBanner();
         renderPostSubmitActions();
         stopTimer();
         updateTimerDisplay();
       } else {
         els.resultBanner.classList.add("hidden");
-        els.examMain.classList.toggle("exam-protected", cfg.maxWarnings > 0);
+        const protect = cfg.maxWarnings > 0;
+        els.examMain.classList.toggle("exam-protected", protect);
+        document.body.classList.toggle("exam-active-protected", protect);
         renderActiveSubmitActions();
         if (isFreshStart) {
           requestFullscreenSafe();
@@ -3093,6 +3209,12 @@ function doPost(e) {
         startTimer();
         // Kiểm tra ngay xem lượt phục hồi có đã quá hạn không
         if (checkDeadlineAndAutoSubmit()) return;
+        // Nếu tải lại trang khi chưa xác nhận cảnh báo rời bài, khôi phục lại hộp thoại khóa
+        if (protect && attempt.pendingWarning) {
+          showWarningModal(false, attempt.pendingWarning.reason || "rời khỏi màn hình làm bài");
+          state.returnedSinceWarning = true;
+        }
+        handleResizeCheck(true);
       }
       window.scrollTo({ top: 0, behavior: "instant" });
     }
@@ -3568,19 +3690,41 @@ function doPost(e) {
     }
 
     /* =====================================================================
-     * 12. GIÁM SÁT RỜI BÀI (GỘP SỰ KIỆN 1,5 GIÂY & KHÔNG TÍNH NHẦM)
+     * 12. GIÁM SÁT RỜI BÀI (MƯỢT, CHỐNG LÁCH LUẬT & CHỐNG TÍNH NHẦM)
      * ===================================================================== */
-    function recordLeaveIncident(reasonLabel) {
-      if (!state.attempt || state.attempt.submitted || cfg.maxWarnings <= 0) return;
-      if (state.teacherOpen || state.warningModalOpen) return;
+    function isProctoringActive() {
+      return Boolean(state.attempt && !state.attempt.submitted && cfg.maxWarnings > 0 && !state.teacherUnlocked);
+    }
+
+    function recordLeaveIncident(reasonLabel, opts = {}) {
+      if (!isProctoringActive()) return;
       if (state.exitingFullscreenProgrammatically) return;
 
       const now = Date.now();
-      if (now - state.startedMsLocal < 1000) return; // Khoảng đệm khởi tạo
-      if (now - state.lastLeaveAt < 1500) return;    // Gộp sự kiện trong 1,5 giây của cùng 1 lần rời bài
-      if (state.isAway) return;
+      if (now < state.proctorGraceUntil) return;
+      if (now < state.returnGraceUntil) return;
+      if (opts.isFullscreenExit && now < state.fsGraceUntil) return;
+      if (now - state.lastLeaveAt < 1200) {
+        // Nếu trình duyệt bắn fullscreenchange ngay trước visibilitychange/blur khi chuyển tab từ toàn màn hình,
+        // vẫn cập nhật trạng thái đang ở ngoài trang để không đếm lặp trong lúc học sinh vẫn ở tab khác.
+        if (opts.causedAway !== false) {
+          state.isAway = true;
+          state.returnedSinceWarning = false;
+        }
+        return;
+      }
+      if (state.isAway) return;                   // Đang ở ngoài trang của cùng 1 lần rời bài
+      if (state.warningModalOpen && !state.returnedSinceWarning) return;
 
-      state.isAway = true;
+      clearBlurCheckTimer();
+      // Nếu học sinh đang mở hộp thoại khóa mật khẩu giáo viên (chưa mở khóa) rồi rời tab -> đóng hộp thoại đó và vẫn tính vi phạm
+      if (state.teacherOpen && !state.teacherUnlocked) {
+        closeTeacherModal();
+      }
+
+      const causedAway = opts.causedAway !== false;
+      state.isAway = causedAway;
+      state.returnedSinceWarning = !causedAway;
       state.lastLeaveAt = now;
       state.attempt.warnings += 1;
       state.attempt.warningLog.push({
@@ -3588,10 +3732,15 @@ function doPost(e) {
         reason: reasonLabel,
         time: fmtDateTime(now)
       });
+
+      const willAutoSubmit = state.attempt.warnings >= cfg.maxWarnings;
+      state.attempt.pendingWarning = willAutoSubmit
+        ? null
+        : { count: state.attempt.warnings, reason: reasonLabel };
       safeSet(KEYS.active, state.attempt);
       updateWarningBadge();
 
-      if (state.attempt.warnings >= cfg.maxWarnings) {
+      if (willAutoSubmit) {
         submitExam("tab_violation");
         showWarningModal(true, reasonLabel);
       } else {
@@ -3599,9 +3748,34 @@ function doPost(e) {
       }
     }
 
+    function handleReturnToExam() {
+      clearBlurCheckTimer();
+      if (state.isAway) {
+        state.isAway = false;
+        const now = Date.now();
+        // Hấp thụ sự kiện thoát toàn màn hình / rung tiêu điểm đến trễ ngay lúc quay lại cửa sổ
+        state.fsGraceUntil = now + 450;
+        state.returnGraceUntil = now + 350;
+        if (state.warningModalOpen) {
+          state.returnedSinceWarning = true;
+        }
+      }
+      if (state.attempt && !state.attempt.submitted) {
+        updateTimerDisplay();
+        if (checkDeadlineAndAutoSubmit()) return;
+      }
+      if (state.warningModalOpen && !document.hidden && document.hasFocus()) {
+        els.btnWarningContinue.focus({ preventScroll: true });
+      }
+    }
+
     function showWarningModal(autoSubmitted, reasonLabel) {
       state.warningModalOpen = true;
       els.modalConfirm.classList.add("hidden");
+      if (els.warningModalBox) {
+        els.warningModalBox.classList.toggle("warn-amber", !autoSubmitted);
+        els.warningModalBox.classList.toggle("warn-danger", autoSubmitted);
+      }
 
       if (!autoSubmitted) {
         els.examMain.classList.add("exam-blurred");
@@ -3623,29 +3797,42 @@ function doPost(e) {
         els.warningBody.innerHTML = "";
         const p1 = document.createElement("p");
         p1.style.margin = "0";
-        p1.textContent = `Bạn đã rời khỏi bài làm đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và chấm điểm bài làm của bạn.`;
+        p1.textContent = cfg.review === "none"
+          ? `Bạn đã rời khỏi bài làm đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và nộp bài làm của bạn về giáo viên.`
+          : `Bạn đã rời khỏi bài làm đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và chấm điểm bài làm của bạn.`;
         els.warningBody.appendChild(p1);
-        els.btnWarningContinue.textContent = "Xem kết quả";
+        els.btnWarningContinue.textContent = cfg.review === "none" ? "Đã hiểu" : "Xem kết quả";
       }
 
       els.modalWarning.classList.remove("hidden");
-      els.btnWarningContinue.focus();
-    }
-
-    function dismissWarningModal() {
-      state.warningModalOpen = false;
-      state.isAway = false;
-      els.modalWarning.classList.add("hidden");
-      els.examMain.classList.remove("exam-blurred");
-      if (state.attempt && !state.attempt.submitted) {
-        if (state.fullscreenEntered && !document.fullscreenElement && !document.webkitFullscreenElement) {
-          requestFullscreenSafe();
-        }
-        checkDeadlineAndAutoSubmit();
+      if (!document.hidden && document.hasFocus()) {
+        els.btnWarningContinue.focus({ preventScroll: true });
       }
     }
 
-    function handleResizeCheck() {
+    function dismissWarningModal() {
+      clearBlurCheckTimer();
+      state.warningModalOpen = false;
+      state.returnedSinceWarning = false;
+      state.isAway = false;
+      state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 900);
+      els.modalWarning.classList.add("hidden");
+      els.examMain.classList.remove("exam-blurred");
+      if (state.attempt && !state.attempt.submitted) {
+        if (state.attempt.pendingWarning) {
+          state.attempt.pendingWarning = null;
+          safeSet(KEYS.active, state.attempt);
+        }
+        if (state.fullscreenEnforced && !isFullscreenNow()) {
+          requestFullscreenSafe();
+        }
+        checkDeadlineAndAutoSubmit();
+      } else if (state.attempt && state.attempt.submitted) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    }
+
+    function handleResizeCheck(forceCheck = false) {
       if (!state.attempt || state.attempt.submitted || cfg.maxWarnings <= 0 || state.advisoryDismissed) return;
       clearTimeout(state.resizeTimer);
       state.resizeTimer = setTimeout(() => {
@@ -3654,7 +3841,7 @@ function doPost(e) {
         const h = window.innerHeight;
         // Loại trừ xoay máy (đổi tỉ lệ ngang/dọc)
         const orient = w >= h ? "landscape" : "portrait";
-        if (state.lastOrientation && state.lastOrientation !== orient) {
+        if (!forceCheck && state.lastOrientation && state.lastOrientation !== orient) {
           state.lastOrientation = orient;
           state.lastViewportW = w;
           state.lastViewportH = h;
@@ -3663,7 +3850,7 @@ function doPost(e) {
         state.lastOrientation = orient;
 
         // Loại trừ bàn phím ảo hoặc thanh địa chỉ di động (chỉ thay đổi chiều cao, giữ nguyên chiều rộng)
-        if (Math.abs(w - state.lastViewportW) < 40) {
+        if (!forceCheck && Math.abs(w - state.lastViewportW) < 40) {
           state.lastViewportH = h;
           return;
         }
@@ -3736,17 +3923,21 @@ function doPost(e) {
       // Đánh dấu đã nộp NGAY TRƯỚC mọi thao tác lưu/bất đồng bộ để tránh ghi trùng
       state.attempt.submitted = true;
       state.attempt.submitReason = reason;
+      state.attempt.pendingWarning = null;
       const now = Date.now();
       state.attempt.submittedAt = now;
 
       stopTimer();
+      clearBlurCheckTimer();
       closeConfirmSubmitModal();
       if (reason !== "tab_violation") {
         state.warningModalOpen = false;
+        state.returnedSinceWarning = false;
         els.modalWarning.classList.add("hidden");
       }
       els.examMain.classList.remove("exam-blurred", "exam-protected");
       els.viewportAdvisory.classList.add("hidden");
+      document.body.classList.remove("exam-active-protected");
       exitFullscreenSafe();
 
       const rawExam = EXAM_BANK[state.attempt.code];
@@ -3788,7 +3979,9 @@ function doPost(e) {
       renderQuestionMap();
       renderResultBanner();
       renderPostSubmitActions();
-      announce(`Đã nộp bài. Điểm của bạn là ${fmtNumVi(record.score)} trên ${cfg.scale}.`);
+      announce(cfg.review === "none"
+        ? "Đã nộp bài kiểm tra thành công. Kết quả đã được ghi nhận cho giáo viên."
+        : `Đã nộp bài. Điểm của bạn là ${fmtNumVi(record.score)} trên ${cfg.scale}.`);
       window.scrollTo({ top: 0, behavior: "smooth" });
 
       // Gửi Google Sheets nếu đã cấu hình
@@ -3811,6 +4004,7 @@ function doPost(e) {
       const r = state.attempt && state.attempt.result;
       if (!r) return;
 
+      const hideAllResults = cfg.review === "none";
       const scoreOnly = cfg.review === "score";
       const reasonCls = r.submitReason === "timeout" ? "timeout"
         : r.submitReason === "tab_violation" ? "violation" : "manual";
@@ -3827,7 +4021,7 @@ function doPost(e) {
       h2.textContent = r.submitReason === "tab_violation"
         ? "Bài thi đã tự nộp do vượt quá số lần cảnh báo"
         : r.submitReason === "timeout"
-          ? "Hết thời gian làm bài · Đã tự động chấm điểm"
+          ? (hideAllResults ? "Hết thời gian làm bài · Bài làm đã được tự động nộp" : "Hết thời gian làm bài · Đã tự động chấm điểm")
           : "Hoàn thành bài kiểm tra!";
 
       const badge = document.createElement("div");
@@ -3837,25 +4031,39 @@ function doPost(e) {
 
       const scoreBox = document.createElement("div");
       scoreBox.className = "score-box";
-      const scoreNum = document.createElement("div");
-      scoreNum.className = "score-num";
-      scoreNum.textContent = fmtNumVi(r.score);
-      const scoreSub = document.createElement("div");
-      scoreSub.className = "score-sub";
-      scoreSub.textContent = `Thang điểm ${cfg.scale}`;
-      scoreBox.append(scoreNum, scoreSub);
+      if (hideAllResults) {
+        const statusTitle = document.createElement("div");
+        statusTitle.className = "score-num";
+        statusTitle.style.fontSize = "1.2rem";
+        statusTitle.textContent = "✓ Đã nộp bài";
+        const statusSub = document.createElement("div");
+        statusSub.className = "score-sub";
+        statusSub.textContent = "Kết quả đã gửi giáo viên";
+        scoreBox.append(statusTitle, statusSub);
+      } else {
+        const scoreNum = document.createElement("div");
+        scoreNum.className = "score-num";
+        scoreNum.textContent = fmtNumVi(r.score);
+        const scoreSub = document.createElement("div");
+        scoreSub.className = "score-sub";
+        scoreSub.textContent = `Thang điểm ${cfg.scale}`;
+        scoreBox.append(scoreNum, scoreSub);
+      }
 
       head.append(left, scoreBox);
 
       const grid = document.createElement("div");
       grid.className = "result-grid";
+      const { done } = getCounts();
       const cells = [
         ["Học sinh", `${r.name} · Lớp ${r.className} · STT ${r.stt}`],
         ["Mã đề", r.code],
         ["Thời gian thực hiện", r.durationText],
         ["Thời điểm nộp", r.submittedAtText]
       ];
-      if (!scoreOnly) {
+      if (hideAllResults) {
+        cells.push(["Số câu đã trả lời", `${done}/${r.mcTotal} câu`]);
+      } else if (!scoreOnly) {
         cells.push(["Trắc nghiệm Phần I", `${r.mcRight}/${r.mcTotal} câu đúng · ${fmtNumVi(r.p1)} điểm`]);
       }
       if (cfg.maxWarnings > 0) {
@@ -3900,12 +4108,15 @@ function doPost(e) {
           saveRecordToLocal(r);
           renderResultBanner();
         });
-        const btnDlSingle = document.createElement("button");
-        btnDlSingle.type = "button";
-        btnDlSingle.className = "btn btn-secondary";
-        btnDlSingle.textContent = "Tải kết quả (.json)";
-        btnDlSingle.addEventListener("click", () => downloadJson([r], `${cfg.id}_${r.className}_STT${r.stt}.json`));
-        actions.append(btnRetrySave, btnDlSingle);
+        actions.appendChild(btnRetrySave);
+        if (!hideAllResults) {
+          const btnDlSingle = document.createElement("button");
+          btnDlSingle.type = "button";
+          btnDlSingle.className = "btn btn-secondary";
+          btnDlSingle.textContent = "Tải kết quả (.json)";
+          btnDlSingle.addEventListener("click", () => downloadJson([r], `${cfg.id}_${r.className}_STT${r.stt}.json`));
+          actions.appendChild(btnDlSingle);
+        }
       }
 
       if (r.syncStatus === "failed") {
@@ -3925,12 +4136,21 @@ function doPost(e) {
         actions.appendChild(btnRetryOne);
       }
 
-      els.resultBanner.append(head, grid, actions);
+      if (hideAllResults) {
+        const blindInfo = document.createElement("div");
+        blindInfo.className = "security-note";
+        blindInfo.style.marginTop = "12px";
+        blindInfo.textContent = "Bài làm của bạn đã được lưu và gửi về giáo viên. Điểm số và kết quả đúng/sai không hiển thị theo quy định của bài kiểm tra.";
+        els.resultBanner.append(head, grid, blindInfo, actions);
+      } else {
+        els.resultBanner.append(head, grid, actions);
+      }
     }
 
     function goHome() {
       stopTimer();
       exitFullscreenSafe();
+      resetProctorState();
       safeRemove(KEYS.active);
       state.attempt = null;
       state.displayQuestions = [];
@@ -3982,11 +4202,15 @@ function doPost(e) {
     }
 
     function closeTeacherModal() {
+      const wasUnlocked = state.teacherUnlocked;
       state.teacherOpen = false;
       state.teacherUnlocked = false; // Luôn khóa lại khi đóng
       els.modalTeacher.classList.add("hidden");
       els.pinManageBox.classList.add("hidden");
       els.clearConfirmBox.classList.add("hidden");
+      if (wasUnlocked && state.attempt && !state.attempt.submitted) {
+        state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 600);
+      }
     }
 
     function getFixedTeacherPin() {
@@ -4417,6 +4641,8 @@ function doPost(e) {
         safeSet(KEYS.records, []);
         safeRemove(KEYS.active);
         stopTimer();
+        exitFullscreenSafe();
+        resetProctorState();
         state.attempt = null;
         state.displayQuestions = [];
         els.dashboard.classList.add("hidden");
@@ -4625,64 +4851,98 @@ function doPost(e) {
       // Giám sát rời bài & kiểm tra thời gian
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
-          recordLeaveIncident("chuyển sang thẻ hoặc ứng dụng khác");
+          clearBlurCheckTimer();
+          recordLeaveIncident("chuyển sang thẻ hoặc ứng dụng khác", { causedAway: true });
         } else {
-          state.isAway = false;
-          if (state.attempt && !state.attempt.submitted) {
-            updateTimerDisplay();
-            checkDeadlineAndAutoSubmit();
-          }
+          handleReturnToExam();
         }
       });
 
       window.addEventListener("blur", () => {
-        recordLeaveIncident("rời khỏi cửa sổ trình duyệt");
+        if (!isProctoringActive()) return;
+        clearBlurCheckTimer();
+        // Chờ 180ms để lọc bỏ các lần mất tiêu điểm thoáng qua của hệ điều hành / chuyển toàn màn hình
+        state.blurCheckTimer = setTimeout(() => {
+          state.blurCheckTimer = null;
+          if (!isProctoringActive()) return;
+          if (document.hidden || !document.hasFocus()) {
+            recordLeaveIncident("rời khỏi cửa sổ trình duyệt", { causedAway: true });
+          }
+        }, 180);
       });
 
       window.addEventListener("focus", () => {
-        state.isAway = false;
-        if (state.attempt && !state.attempt.submitted) {
-          updateTimerDisplay();
-          checkDeadlineAndAutoSubmit();
+        handleReturnToExam();
+      });
+
+      window.addEventListener("beforeunload", e => {
+        if (state.attempt && !state.attempt.submitted && cfg.maxWarnings > 0) {
+          state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 2500);
+          e.preventDefault();
+          e.returnValue = "";
         }
       });
 
       const onFsChange = () => {
-        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+        const isFs = isFullscreenNow();
         if (isFs) {
-          state.fullscreenEntered = true;
-        } else if (state.fullscreenEntered) {
-          state.fullscreenEntered = false;
+          state.fullscreenActive = true;
+          state.fullscreenEnforced = true;
           if (state.attempt && !state.attempt.submitted) {
-            recordLeaveIncident("thoát chế độ toàn màn hình");
+            state.attempt.usedFullscreen = true;
+            safeSet(KEYS.active, state.attempt);
+          }
+        } else if (state.fullscreenActive) {
+          state.fullscreenActive = false;
+          if (isProctoringActive()) {
+            const awayNow = document.hidden || !document.hasFocus();
+            recordLeaveIncident(
+              awayNow ? "chuyển sang thẻ hoặc ứng dụng khác" : "thoát chế độ toàn màn hình",
+              { causedAway: awayNow, isFullscreenExit: true }
+            );
           }
         }
       };
       document.addEventListener("fullscreenchange", onFsChange);
       document.addEventListener("webkitfullscreenchange", onFsChange);
+      document.addEventListener("MSFullscreenChange", onFsChange);
 
       window.addEventListener("resize", () => {
         updateHeaderOffset();
         handleResizeCheck();
       });
 
-      // Hạn chế sao chép trong vùng đề khi đang làm bài có giám sát
-      els.questionsContainer.addEventListener("copy", e => {
-        if (cfg.maxWarnings > 0 && state.attempt && !state.attempt.submitted) {
+      // Hạn chế sao chép, chuột phải, kéo chọn và phím tắt gian lận trong khi đang làm bài
+      const blockProtectedAction = (e, toastMsg) => {
+        if (isProctoringActive() && !state.teacherOpen) {
           e.preventDefault();
+          if (toastMsg) showProctorToast(toastMsg);
         }
-      });
-      els.questionsContainer.addEventListener("contextmenu", e => {
-        if (cfg.maxWarnings > 0 && state.attempt && !state.attempt.submitted) {
-          e.preventDefault();
-        }
-      });
+      };
+      els.dashboard.addEventListener("copy", e => blockProtectedAction(e, "Không được sao chép nội dung khi đang làm bài."));
+      els.dashboard.addEventListener("cut", e => blockProtectedAction(e, "Không được sao chép nội dung khi đang làm bài."));
+      els.dashboard.addEventListener("contextmenu", e => blockProtectedAction(e, "Chuột phải đã được tắt trong thời gian làm bài."));
+      els.dashboard.addEventListener("dragstart", e => blockProtectedAction(e, ""));
 
-      // Phím Esc đóng hộp thoại giáo viên / xác nhận nộp (không đóng cảnh báo bắt buộc)
+      // Phím Esc đóng hộp thoại giáo viên / xác nhận nộp (không đóng cảnh báo bắt buộc) & chặn phím tắt gian lận
       document.addEventListener("keydown", e => {
         if (e.key === "Escape") {
           if (state.teacherOpen) closeTeacherModal();
           else if (!els.modalConfirm.classList.contains("hidden")) closeConfirmSubmitModal();
+          return;
+        }
+        if (isProctoringActive() && !state.teacherOpen) {
+          const k = (e.key || "").toLowerCase();
+          const mod = e.ctrlKey || e.metaKey;
+          if (e.key === "F12" || (mod && e.shiftKey && (k === "i" || k === "j" || k === "c"))) {
+            e.preventDefault();
+            showProctorToast("Không được mở công cụ kiểm tra khi đang làm bài.");
+            return;
+          }
+          if (mod && (k === "c" || k === "x" || k === "a" || k === "p" || k === "s" || k === "u")) {
+            e.preventDefault();
+            showProctorToast("Phím tắt sao chép / in / lưu đã được tắt khi đang làm bài.");
+          }
         }
       });
     }
