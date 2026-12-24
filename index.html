@@ -394,6 +394,56 @@
     .exam-protected {
       -webkit-user-select: none;
       user-select: none;
+      -webkit-touch-callout: none;
+    }
+    .exam-protected img,
+    .exam-protected svg {
+      pointer-events: none;
+    }
+    .exam-watermark {
+      position: fixed;
+      inset: 0;
+      z-index: 45;
+      pointer-events: none;
+      user-select: none;
+      background-repeat: repeat;
+      background-position: 0 0;
+    }
+    .screenshot-shield {
+      position: fixed;
+      inset: 0;
+      z-index: 68;
+      background: #0f172a;
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+      user-select: none;
+    }
+    .screenshot-shield-card {
+      max-width: 440px;
+      padding: 26px 24px;
+      border-radius: 18px;
+      background: rgba(30, 41, 59, 0.94);
+      border: 1px solid rgba(251, 231, 170, 0.4);
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48);
+    }
+    .screenshot-shield-card h2 {
+      margin: 0 0 8px;
+      font-size: 1.15rem;
+      font-weight: 800;
+      color: var(--gold);
+    }
+    .screenshot-shield-card p {
+      margin: 0;
+      font-size: 0.92rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+    .print-block-notice {
+      display: none;
     }
     .proctor-toast {
       position: fixed;
@@ -413,8 +463,19 @@
       pointer-events: none;
     }
     @media print {
-      body.exam-active-protected #dashboard {
+      body.exam-active-protected #dashboard,
+      body.exam-active-protected #exam-watermark,
+      body.exam-active-protected #screenshot-shield,
+      body.exam-active-protected .modal-overlay {
         display: none !important;
+      }
+      body.exam-active-protected .print-block-notice {
+        display: block !important;
+        padding: 40px 24px;
+        text-align: center;
+        font-size: 1.1rem;
+        font-weight: 700;
+        color: #1e2a45;
       }
     }
 
@@ -1160,9 +1221,17 @@
   </style>
 </head>
 <body>
-  <!-- LIVE ANNOUNCER -->
+  <!-- LIVE ANNOUNCER & ANTI-SCREENSHOT LAYERS -->
   <div id="live-status" class="sr-only" aria-live="polite"></div>
   <div id="proctor-toast" class="proctor-toast hidden" role="status" aria-live="polite"></div>
+  <div id="exam-watermark" class="exam-watermark hidden" aria-hidden="true"></div>
+  <div id="screenshot-shield" class="screenshot-shield hidden" aria-hidden="true">
+    <div class="screenshot-shield-card">
+      <h2>Màn hình đang được bảo vệ chống chụp</h2>
+      <p id="screenshot-shield-msg">Nội dung bài kiểm tra tạm thời bị ẩn để ngăn chụp màn hình hoặc rời cửa sổ. Hãy quay lại cửa sổ bài làm để tiếp tục.</p>
+    </div>
+  </div>
+  <div class="print-block-notice">Không được phép in hoặc xuất PDF nội dung đề kiểm tra.</div>
 
   <!-- LOGIN SCREEN -->
   <main id="login-screen" class="login-backdrop">
@@ -1540,6 +1609,7 @@
       shuffleOptions: true,
       shuffleStatements: true,
       maxWarnings: 3, // Cảnh báo & tạm khóa lần 1 và 2, tự nộp ở lần 3; đặt 0 để tắt giám sát
+      antiScreenshot: true, // Chống chụp màn hình: màn đen tức thì khi rời cửa sổ/nhấn phím chụp, xóa clipboard, watermark định danh
       allowRetake: false,
       review: "none", // "none" (ẩn điểm & đúng/sai) | "score" | "status" | "solutions"
       teacherPin: "123456", // Mật khẩu cố định để truy cập Khu vực giáo viên (để trống nếu muốn tự đặt cục bộ)
@@ -2764,6 +2834,11 @@ function doPost(e) {
       exitingFullscreenProgrammatically: false,
       blurCheckTimer: null,
       proctorToastTimer: null,
+      // Chống chụp màn hình
+      shieldTempTimer: null,
+      screenshotBlackoutLocked: false,
+      watermarkTimer: null,
+      watermarkObserver: null,
       // Kiểm tra cửa sổ thu hẹp (không phạt nhầm)
       lastOrientation: null,
       lastViewportW: window.innerWidth,
@@ -2785,6 +2860,9 @@ function doPost(e) {
     const els = {
       liveStatus: $("live-status"),
       proctorToast: $("proctor-toast"),
+      examWatermark: $("exam-watermark"),
+      screenshotShield: $("screenshot-shield"),
+      screenshotShieldMsg: $("screenshot-shield-msg"),
       loginScreen: $("login-screen"),
       loginTitle: $("login-title"),
       loginSubtitle: $("login-subtitle"),
@@ -2917,11 +2995,12 @@ function doPost(e) {
       });
 
       if (cfg.maxWarnings > 0) {
+        const screenshotRule = cfg.antiScreenshot ? ", chụp màn hình" : "";
         const blindNote = cfg.review === "none"
           ? " Sau khi nộp bài, điểm số và đáp án đúng/sai sẽ được ẩn và gửi trực tiếp về giáo viên."
           : "";
         els.loginRulesBox.textContent =
-          `Quy chế làm bài: Không chuyển tab, chuyển cửa sổ ứng dụng hoặc thoát toàn màn hình khi đang làm bài. Hệ thống cảnh báo và tạm khóa ở lần 1–${cfg.maxWarnings - 1}, tự động nộp bài ở lần thứ ${cfg.maxWarnings}.${blindNote}`;
+          `Quy chế làm bài: Không chuyển tab, chuyển cửa sổ ứng dụng${screenshotRule} hoặc thoát toàn màn hình khi đang làm bài. Hệ thống cảnh báo và tạm khóa ở lần 1–${cfg.maxWarnings - 1}, tự động nộp bài ở lần thứ ${cfg.maxWarnings}.${blindNote}`;
         els.loginRulesBox.classList.remove("hidden");
       } else if (cfg.review === "none") {
         els.loginRulesBox.textContent =
@@ -3085,10 +3164,199 @@ function doPost(e) {
       }, 2200);
     }
 
+    function isAntiScreenshotActive() {
+      return Boolean(cfg.antiScreenshot && state.attempt && !state.attempt.submitted && !state.teacherUnlocked);
+    }
+
+    function shouldShowWatermark() {
+      return Boolean(cfg.antiScreenshot && state.attempt && !state.teacherUnlocked);
+    }
+
+    function escapeSvgText(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function buildWatermarkDataUri(attempt) {
+      const line1 = escapeSvgText(`${attempt.student.name} · ${attempt.student.className} · STT ${attempt.student.stt}`);
+      const line2 = escapeSvgText(`Mã đề ${attempt.code} · ${fmtDateTime(Date.now())}`);
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="340" height="200" viewBox="0 0 340 200">` +
+        `<g transform="translate(170,100) rotate(-26)" text-anchor="middle" font-family="Inter,system-ui,sans-serif" fill="rgba(30,42,69,0.085)">` +
+        `<text x="0" y="-6" font-size="13" font-weight="700">${line1}</text>` +
+        `<text x="0" y="14" font-size="11.5" font-weight="600">${line2}</text>` +
+        `</g></svg>`;
+      return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
+    }
+
+    function ensureWatermarkElement() {
+      let el = document.getElementById("exam-watermark");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "exam-watermark";
+        el.className = "exam-watermark";
+        el.setAttribute("aria-hidden", "true");
+        document.body.appendChild(el);
+      }
+      els.examWatermark = el;
+      return el;
+    }
+
+    function refreshWatermark() {
+      const active = shouldShowWatermark();
+      if (!active) {
+        if (els.examWatermark) {
+          els.examWatermark.classList.add("hidden");
+          els.examWatermark.style.backgroundImage = "";
+        }
+        return;
+      }
+      const el = ensureWatermarkElement();
+      el.className = "exam-watermark";
+      el.style.display = "";
+      el.style.visibility = "";
+      el.style.opacity = "";
+      el.style.backgroundImage = buildWatermarkDataUri(state.attempt);
+    }
+
+    function stopWatermarkProtection() {
+      if (state.watermarkTimer) {
+        clearInterval(state.watermarkTimer);
+        state.watermarkTimer = null;
+      }
+      if (state.watermarkObserver) {
+        try { state.watermarkObserver.disconnect(); } catch (e) { /* ignore */ }
+        state.watermarkObserver = null;
+      }
+      if (els.examWatermark) {
+        els.examWatermark.classList.add("hidden");
+        els.examWatermark.style.backgroundImage = "";
+      }
+    }
+
+    function startWatermarkProtection() {
+      stopWatermarkProtection();
+      if (!shouldShowWatermark()) return;
+      refreshWatermark();
+      state.watermarkTimer = setInterval(() => {
+        if (shouldShowWatermark()) refreshWatermark();
+        else stopWatermarkProtection();
+      }, 60000);
+
+      if (typeof MutationObserver === "function") {
+        let restoring = false;
+        const obs = new MutationObserver(() => {
+          if (restoring || !shouldShowWatermark()) return;
+          const el = document.getElementById("exam-watermark");
+          const tampered = !el ||
+            el.classList.contains("hidden") ||
+            el.style.display === "none" ||
+            el.style.visibility === "hidden" ||
+            el.style.opacity === "0" ||
+            !el.style.backgroundImage;
+          if (tampered) {
+            restoring = true;
+            try {
+              refreshWatermark();
+              if (els.examWatermark) {
+                obs.observe(els.examWatermark, { attributes: true, attributeFilter: ["class", "style"] });
+              }
+            } finally {
+              restoring = false;
+            }
+          }
+        });
+        obs.observe(document.body, { childList: true });
+        if (els.examWatermark) {
+          obs.observe(els.examWatermark, { attributes: true, attributeFilter: ["class", "style"] });
+        }
+        state.watermarkObserver = obs;
+      }
+    }
+
+    function showScreenshotShield(msg, opts = {}) {
+      if (!cfg.antiScreenshot || !els.screenshotShield) return;
+      clearTimeout(state.shieldTempTimer);
+      state.shieldTempTimer = null;
+      if (msg && els.screenshotShieldMsg) {
+        els.screenshotShieldMsg.textContent = msg;
+      }
+      els.screenshotShield.classList.remove("hidden");
+      els.screenshotShield.style.display = "";
+      els.screenshotShield.style.visibility = "";
+      els.screenshotShield.style.opacity = "";
+      if (opts.lockUntilDismiss) {
+        state.screenshotBlackoutLocked = true;
+      }
+      if (opts.tempMs && opts.tempMs > 0) {
+        state.shieldTempTimer = setTimeout(() => {
+          state.shieldTempTimer = null;
+          if (!state.screenshotBlackoutLocked && !document.hidden && !state.isAway) {
+            hideScreenshotShield(false);
+          }
+        }, opts.tempMs);
+      }
+    }
+
+    function hideScreenshotShield(force = false) {
+      if (!force && state.screenshotBlackoutLocked) return;
+      clearTimeout(state.shieldTempTimer);
+      state.shieldTempTimer = null;
+      state.screenshotBlackoutLocked = false;
+      if (els.screenshotShield) {
+        els.screenshotShield.classList.add("hidden");
+      }
+    }
+
+    function clearClipboardBestEffort() {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText("Chụp màn hình đã bị vô hiệu hóa trong thời gian làm bài kiểm tra.").catch(() => {});
+        }
+      } catch (e) { /* trình duyệt không cấp quyền clipboard */ }
+    }
+
+    function handleScreenshotAttempt(sourceLabel) {
+      if (!isAntiScreenshotActive()) return;
+      const shouldLock = cfg.maxWarnings > 0;
+      showScreenshotShield(
+        "Phát hiện thao tác chụp màn hình. Nội dung bài kiểm tra đã được che để bảo vệ đề thi.",
+        shouldLock ? { lockUntilDismiss: true } : { tempMs: 2200 }
+      );
+      clearClipboardBestEffort();
+      showProctorToast("Không được phép chụp màn hình khi đang làm bài.");
+      if (cfg.maxWarnings > 0) {
+        recordLeaveIncident(sourceLabel || "phát hiện thao tác chụp màn hình", {
+          causedAway: false,
+          isScreenshot: true
+        });
+      }
+    }
+
+    function detectScreenshotShortcut(e) {
+      const k = (e.key || "").toLowerCase();
+      const code = (e.code || "").toLowerCase();
+      if (k === "printscreen" || code === "printscreen" || e.keyCode === 44) {
+        return "nhấn phím chụp màn hình PrintScreen";
+      }
+      if (e.metaKey && e.shiftKey && (k === "s" || k === "3" || k === "4" || k === "5" || k === "6")) {
+        return "tổ hợp phím chụp màn hình hệ thống";
+      }
+      if (e.ctrlKey && e.shiftKey && k === "s") {
+        return "tổ hợp phím chụp màn hình Ctrl+Shift+S";
+      }
+      return "";
+    }
+
     function resetProctorState() {
       clearBlurCheckTimer();
       clearTimeout(state.resizeTimer);
       clearTimeout(state.proctorToastTimer);
+      hideScreenshotShield(true);
+      stopWatermarkProtection();
       state.isAway = false;
       state.lastLeaveAt = 0;
       state.proctorGraceUntil = 0;
@@ -3193,15 +3461,18 @@ function doPost(e) {
       if (attempt.submitted) {
         els.examMain.classList.remove("exam-protected");
         document.body.classList.remove("exam-active-protected");
+        hideScreenshotShield(true);
+        startWatermarkProtection();
         renderResultBanner();
         renderPostSubmitActions();
         stopTimer();
         updateTimerDisplay();
       } else {
         els.resultBanner.classList.add("hidden");
-        const protect = cfg.maxWarnings > 0;
+        const protect = cfg.maxWarnings > 0 || cfg.antiScreenshot;
         els.examMain.classList.toggle("exam-protected", protect);
         document.body.classList.toggle("exam-active-protected", protect);
+        startWatermarkProtection();
         renderActiveSubmitActions();
         if (isFreshStart) {
           requestFullscreenSafe();
@@ -3210,8 +3481,12 @@ function doPost(e) {
         // Kiểm tra ngay xem lượt phục hồi có đã quá hạn không
         if (checkDeadlineAndAutoSubmit()) return;
         // Nếu tải lại trang khi chưa xác nhận cảnh báo rời bài, khôi phục lại hộp thoại khóa
-        if (protect && attempt.pendingWarning) {
-          showWarningModal(false, attempt.pendingWarning.reason || "rời khỏi màn hình làm bài");
+        if (cfg.maxWarnings > 0 && attempt.pendingWarning) {
+          showWarningModal(
+            false,
+            attempt.pendingWarning.reason || "rời khỏi màn hình làm bài",
+            Boolean(attempt.pendingWarning.isScreenshot)
+          );
           state.returnedSinceWarning = true;
         }
         handleResizeCheck(true);
@@ -3701,8 +3976,8 @@ function doPost(e) {
       if (state.exitingFullscreenProgrammatically) return;
 
       const now = Date.now();
-      if (now < state.proctorGraceUntil) return;
-      if (now < state.returnGraceUntil) return;
+      if (!opts.isScreenshot && now < state.proctorGraceUntil) return;
+      if (!opts.isScreenshot && now < state.returnGraceUntil) return;
       if (opts.isFullscreenExit && now < state.fsGraceUntil) return;
       if (now - state.lastLeaveAt < 1200) {
         // Nếu trình duyệt bắn fullscreenchange ngay trước visibilitychange/blur khi chuyển tab từ toàn màn hình,
@@ -3736,20 +4011,21 @@ function doPost(e) {
       const willAutoSubmit = state.attempt.warnings >= cfg.maxWarnings;
       state.attempt.pendingWarning = willAutoSubmit
         ? null
-        : { count: state.attempt.warnings, reason: reasonLabel };
+        : { count: state.attempt.warnings, reason: reasonLabel, isScreenshot: Boolean(opts.isScreenshot) };
       safeSet(KEYS.active, state.attempt);
       updateWarningBadge();
 
       if (willAutoSubmit) {
         submitExam("tab_violation");
-        showWarningModal(true, reasonLabel);
+        showWarningModal(true, reasonLabel, Boolean(opts.isScreenshot));
       } else {
-        showWarningModal(false, reasonLabel);
+        showWarningModal(false, reasonLabel, Boolean(opts.isScreenshot));
       }
     }
 
     function handleReturnToExam() {
       clearBlurCheckTimer();
+      hideScreenshotShield(false);
       if (state.isAway) {
         state.isAway = false;
         const now = Date.now();
@@ -3769,7 +4045,7 @@ function doPost(e) {
       }
     }
 
-    function showWarningModal(autoSubmitted, reasonLabel) {
+    function showWarningModal(autoSubmitted, reasonLabel, isScreenshot = false) {
       state.warningModalOpen = true;
       els.modalConfirm.classList.add("hidden");
       if (els.warningModalBox) {
@@ -3779,11 +4055,15 @@ function doPost(e) {
 
       if (!autoSubmitted) {
         els.examMain.classList.add("exam-blurred");
-        els.warningTitle.textContent = `Cảnh báo rời bài lần ${state.attempt.warnings}/${cfg.maxWarnings}`;
+        els.warningTitle.textContent = isScreenshot
+          ? `Cảnh báo chụp màn hình lần ${state.attempt.warnings}/${cfg.maxWarnings}`
+          : `Cảnh báo rời bài lần ${state.attempt.warnings}/${cfg.maxWarnings}`;
         els.warningBody.innerHTML = "";
         const p1 = document.createElement("p");
         p1.style.margin = "0 0 8px";
-        p1.textContent = `Hệ thống ghi nhận bạn vừa rời khỏi màn hình làm bài (${reasonLabel}).`;
+        p1.textContent = isScreenshot
+          ? `Hệ thống đã che nội dung đề do phát hiện thao tác chụp màn hình (${reasonLabel}).`
+          : `Hệ thống ghi nhận bạn vừa rời khỏi màn hình làm bài (${reasonLabel}).`;
         const p2 = document.createElement("p");
         p2.style.margin = "0";
         p2.style.fontWeight = "600";
@@ -3798,8 +4078,8 @@ function doPost(e) {
         const p1 = document.createElement("p");
         p1.style.margin = "0";
         p1.textContent = cfg.review === "none"
-          ? `Bạn đã rời khỏi bài làm đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và nộp bài làm của bạn về giáo viên.`
-          : `Bạn đã rời khỏi bài làm đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và chấm điểm bài làm của bạn.`;
+          ? `Bạn đã vi phạm quy chế làm bài đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và nộp bài làm của bạn về giáo viên.`
+          : `Bạn đã vi phạm quy chế làm bài đủ ${cfg.maxWarnings}/${cfg.maxWarnings} lần (${reasonLabel}). Hệ thống đã tự động khóa và chấm điểm bài làm của bạn.`;
         els.warningBody.appendChild(p1);
         els.btnWarningContinue.textContent = cfg.review === "none" ? "Đã hiểu" : "Xem kết quả";
       }
@@ -3812,6 +4092,7 @@ function doPost(e) {
 
     function dismissWarningModal() {
       clearBlurCheckTimer();
+      hideScreenshotShield(true);
       state.warningModalOpen = false;
       state.returnedSinceWarning = false;
       state.isAway = false;
@@ -3929,6 +4210,7 @@ function doPost(e) {
 
       stopTimer();
       clearBlurCheckTimer();
+      hideScreenshotShield(true);
       closeConfirmSubmitModal();
       if (reason !== "tab_violation") {
         state.warningModalOpen = false;
@@ -3938,6 +4220,7 @@ function doPost(e) {
       els.examMain.classList.remove("exam-blurred", "exam-protected");
       els.viewportAdvisory.classList.add("hidden");
       document.body.classList.remove("exam-active-protected");
+      refreshWatermark();
       exitFullscreenSafe();
 
       const rawExam = EXAM_BANK[state.attempt.code];
@@ -4211,6 +4494,9 @@ function doPost(e) {
       if (wasUnlocked && state.attempt && !state.attempt.submitted) {
         state.proctorGraceUntil = Math.max(state.proctorGraceUntil, Date.now() + 600);
       }
+      if (shouldShowWatermark()) {
+        startWatermarkProtection();
+      }
     }
 
     function getFixedTeacherPin() {
@@ -4221,6 +4507,8 @@ function doPost(e) {
       const fixedPin = getFixedTeacherPin();
       const storedHash = fixedPin ? "" : safeGet(KEYS.pinHash, "");
       if (state.teacherUnlocked) {
+        hideScreenshotShield(true);
+        stopWatermarkProtection();
         els.teacherLockView.classList.add("hidden");
         els.teacherContentView.classList.remove("hidden");
         els.btnManagePin.classList.toggle("hidden", Boolean(fixedPin));
@@ -4747,6 +5035,14 @@ function doPost(e) {
 
       // Hộp thoại cảnh báo rời bài
       els.btnWarningContinue.addEventListener("click", dismissWarningModal);
+      if (els.screenshotShield) {
+        els.screenshotShield.addEventListener("pointerdown", () => {
+          if (!state.screenshotBlackoutLocked && !state.warningModalOpen && !document.hidden) {
+            state.isAway = false;
+            hideScreenshotShield(false);
+          }
+        });
+      }
 
       // Các nút trong khu vực giáo viên
       els.tabBtnScores.addEventListener("click", () => setTeacherTab("scores"));
@@ -4848,10 +5144,13 @@ function doPost(e) {
         }
       });
 
-      // Giám sát rời bài & kiểm tra thời gian
+      // Giám sát rời bài, chống chụp màn hình & kiểm tra thời gian
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
           clearBlurCheckTimer();
+          if (isAntiScreenshotActive()) {
+            showScreenshotShield("Nội dung bài kiểm tra tạm ẩn do chuyển sang thẻ hoặc ứng dụng khác.");
+          }
           recordLeaveIncident("chuyển sang thẻ hoặc ứng dụng khác", { causedAway: true });
         } else {
           handleReturnToExam();
@@ -4859,6 +5158,10 @@ function doPost(e) {
       });
 
       window.addEventListener("blur", () => {
+        if (isAntiScreenshotActive()) {
+          // Che màn đen NGAY LẬP TỨC (0 ms) để chặn Snipping Tool / công cụ chụp ngoài cửa sổ
+          showScreenshotShield("Nội dung bài kiểm tra tạm ẩn khi cửa sổ mất tiêu điểm để chống chụp màn hình.");
+        }
         if (!isProctoringActive()) return;
         clearBlurCheckTimer();
         // Chờ 180ms để lọc bỏ các lần mất tiêu điểm thoáng qua của hệ điều hành / chuyển toàn màn hình
@@ -4873,6 +5176,13 @@ function doPost(e) {
 
       window.addEventListener("focus", () => {
         handleReturnToExam();
+      });
+
+      window.addEventListener("beforeprint", () => {
+        if (isAntiScreenshotActive()) {
+          showScreenshotShield("Không được phép in hoặc xuất PDF khi đang làm bài kiểm tra.", { tempMs: 2200 });
+          showProctorToast("Không được phép in hoặc xuất PDF đề kiểm tra.");
+        }
       });
 
       window.addEventListener("beforeunload", e => {
@@ -4924,12 +5234,25 @@ function doPost(e) {
       els.dashboard.addEventListener("contextmenu", e => blockProtectedAction(e, "Chuột phải đã được tắt trong thời gian làm bài."));
       els.dashboard.addEventListener("dragstart", e => blockProtectedAction(e, ""));
 
-      // Phím Esc đóng hộp thoại giáo viên / xác nhận nộp (không đóng cảnh báo bắt buộc) & chặn phím tắt gian lận
+      // Phím Esc đóng hộp thoại giáo viên / xác nhận nộp (không đóng cảnh báo bắt buộc) & chặn phím tắt gian lận / chụp màn hình
       document.addEventListener("keydown", e => {
         if (e.key === "Escape") {
           if (state.teacherOpen) closeTeacherModal();
           else if (!els.modalConfirm.classList.contains("hidden")) closeConfirmSubmitModal();
           return;
+        }
+        if (isAntiScreenshotActive()) {
+          const shotReason = detectScreenshotShortcut(e);
+          if (shotReason) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleScreenshotAttempt(shotReason);
+            return;
+          }
+          // Che màn đen dự phòng ngay khi nhấn giữ tổ hợp Win/Cmd + Shift trước khi hệ điều hành chiếm quyền chụp
+          if ((e.key === "Shift" && e.metaKey) || (e.key === "Meta" && e.shiftKey)) {
+            showScreenshotShield("Phát hiện tổ hợp phím hệ thống (Win/Cmd + Shift). Màn hình tạm thời được che để chống chụp.", { tempMs: 1800 });
+          }
         }
         if (isProctoringActive() && !state.teacherOpen) {
           const k = (e.key || "").toLowerCase();
@@ -4944,7 +5267,18 @@ function doPost(e) {
             showProctorToast("Phím tắt sao chép / in / lưu đã được tắt khi đang làm bài.");
           }
         }
-      });
+      }, true);
+
+      // Bắt sự kiện keyup riêng cho phím PrintScreen (Windows thường chỉ gửi keyup, không gửi keydown)
+      document.addEventListener("keyup", e => {
+        if (!isAntiScreenshotActive()) return;
+        const shotReason = detectScreenshotShortcut(e);
+        if (shotReason) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleScreenshotAttempt(shotReason);
+        }
+      }, true);
     }
 
     function init() {
