@@ -2839,6 +2839,8 @@ function doPost(e) {
       screenshotBlackoutLocked: false,
       watermarkTimer: null,
       watermarkObserver: null,
+      multiTouchStart: null,
+      lastVolumeKeyAt: 0,
       // Kiểm tra cửa sổ thu hẹp (không phạt nhầm)
       lastOrientation: null,
       lastViewportW: window.innerWidth,
@@ -3164,6 +3166,16 @@ function doPost(e) {
       }, 2200);
     }
 
+    function isMobileDevice() {
+      try {
+        const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+        const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+        return coarse || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+      } catch (e) {
+        return false;
+      }
+    }
+
     function isAntiScreenshotActive() {
       return Boolean(cfg.antiScreenshot && state.attempt && !state.attempt.submitted && !state.teacherUnlocked);
     }
@@ -3182,12 +3194,19 @@ function doPost(e) {
     }
 
     function buildWatermarkDataUri(attempt) {
+      const compact = window.innerWidth <= 560 || isMobileDevice();
+      const w = compact ? 240 : 340;
+      const h = compact ? 155 : 200;
+      const cx = Math.round(w / 2);
+      const cy = Math.round(h / 2);
+      const f1 = compact ? 11.5 : 13;
+      const f2 = compact ? 10 : 11.5;
       const line1 = escapeSvgText(`${attempt.student.name} · ${attempt.student.className} · STT ${attempt.student.stt}`);
       const line2 = escapeSvgText(`Mã đề ${attempt.code} · ${fmtDateTime(Date.now())}`);
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="340" height="200" viewBox="0 0 340 200">` +
-        `<g transform="translate(170,100) rotate(-26)" text-anchor="middle" font-family="Inter,system-ui,sans-serif" fill="rgba(30,42,69,0.085)">` +
-        `<text x="0" y="-6" font-size="13" font-weight="700">${line1}</text>` +
-        `<text x="0" y="14" font-size="11.5" font-weight="600">${line2}</text>` +
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+        `<g transform="translate(${cx},${cy}) rotate(-26)" text-anchor="middle" font-family="Inter,system-ui,sans-serif" fill="rgba(30,42,69,0.09)">` +
+        `<text x="0" y="-6" font-size="${f1}" font-weight="700">${line1}</text>` +
+        `<text x="0" y="12" font-size="${f2}" font-weight="600">${line2}</text>` +
         `</g></svg>`;
       return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
     }
@@ -3339,7 +3358,7 @@ function doPost(e) {
     function detectScreenshotShortcut(e) {
       const k = (e.key || "").toLowerCase();
       const code = (e.code || "").toLowerCase();
-      if (k === "printscreen" || code === "printscreen" || e.keyCode === 44) {
+      if (k === "printscreen" || code === "printscreen" || k === "snapshot" || k === "screencapture" || e.keyCode === 44) {
         return "nhấn phím chụp màn hình PrintScreen";
       }
       if (e.metaKey && e.shiftKey && (k === "s" || k === "3" || k === "4" || k === "5" || k === "6")) {
@@ -3351,12 +3370,25 @@ function doPost(e) {
       return "";
     }
 
+    function getTouchCentroid(touches) {
+      let sx = 0, sy = 0;
+      const len = touches ? touches.length : 0;
+      if (!len) return { x: 0, y: 0 };
+      for (let i = 0; i < len; i++) {
+        sx += touches[i].clientX;
+        sy += touches[i].clientY;
+      }
+      return { x: sx / len, y: sy / len };
+    }
+
     function resetProctorState() {
       clearBlurCheckTimer();
       clearTimeout(state.resizeTimer);
       clearTimeout(state.proctorToastTimer);
       hideScreenshotShield(true);
       stopWatermarkProtection();
+      state.multiTouchStart = null;
+      state.lastVolumeKeyAt = 0;
       state.isAway = false;
       state.lastLeaveAt = 0;
       state.proctorGraceUntil = 0;
@@ -5159,24 +5191,90 @@ function doPost(e) {
 
       window.addEventListener("blur", () => {
         if (isAntiScreenshotActive()) {
-          // Che màn đen NGAY LẬP TỨC (0 ms) để chặn Snipping Tool / công cụ chụp ngoài cửa sổ
+          // Che màn đen NGAY LẬP TỨC (0 ms) để chặn Snipping Tool / thanh chụp màn hình trên điện thoại
           showScreenshotShield("Nội dung bài kiểm tra tạm ẩn khi cửa sổ mất tiêu điểm để chống chụp màn hình.");
         }
         if (!isProctoringActive()) return;
         clearBlurCheckTimer();
-        // Chờ 180ms để lọc bỏ các lần mất tiêu điểm thoáng qua của hệ điều hành / chuyển toàn màn hình
+        const mobile = isMobileDevice();
+        const recentVolKey = mobile && (Date.now() - state.lastVolumeKeyAt < 1200);
+        if (recentVolKey && isAntiScreenshotActive()) {
+          handleScreenshotAttempt("tổ hợp phím cứng chụp màn hình trên điện thoại");
+          return;
+        }
+        // Trên điện thoại (không có ô nhập chữ khi làm trắc nghiệm), dùng ngưỡng 70 ms để bắt kịp thanh công cụ chụp / Control Center; trên máy tính giữ 180 ms lọc rung tiêu điểm
+        const delayMs = mobile ? 70 : 180;
         state.blurCheckTimer = setTimeout(() => {
           state.blurCheckTimer = null;
           if (!isProctoringActive()) return;
           if (document.hidden || !document.hasFocus()) {
-            recordLeaveIncident("rời khỏi cửa sổ trình duyệt", { causedAway: true });
+            if (mobile && (Date.now() - state.lastVolumeKeyAt < 1500) && isAntiScreenshotActive()) {
+              handleScreenshotAttempt("tổ hợp phím cứng chụp màn hình trên điện thoại");
+            } else {
+              recordLeaveIncident(
+                mobile ? "rời màn hình hoặc mở thanh hệ thống / chụp ảnh trên điện thoại" : "rời khỏi cửa sổ trình duyệt",
+                { causedAway: true }
+              );
+            }
           }
-        }, 180);
+        }, delayMs);
       });
 
       window.addEventListener("focus", () => {
         handleReturnToExam();
       });
+
+      // Hỗ trợ iOS Safari / Android WebView khi thoát ứng dụng hoặc kích hoạt giao diện chụp/chia sẻ
+      window.addEventListener("pagehide", () => {
+        if (isAntiScreenshotActive()) {
+          showScreenshotShield("Nội dung bài kiểm tra tạm ẩn để bảo vệ đề thi.");
+        }
+        if (isProctoringActive()) {
+          recordLeaveIncident("rời khỏi trình duyệt trên thiết bị di động", { causedAway: true });
+        }
+      });
+
+      // Bắt cử chỉ chụp màn hình 3 ngón tay trên điện thoại Android (Xiaomi, Oppo, Vivo, Realme, OnePlus...)
+      document.addEventListener("touchstart", e => {
+        if (!isAntiScreenshotActive()) return;
+        if (e.touches && e.touches.length >= 3) {
+          const c = getTouchCentroid(e.touches);
+          state.multiTouchStart = { time: Date.now(), x: c.x, y: c.y, count: e.touches.length };
+          showScreenshotShield("Phát hiện cử chỉ chạm nhiều ngón tay trên điện thoại. Màn hình tạm che để chống chụp.", { tempMs: 1600 });
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener("touchmove", e => {
+        if (!isAntiScreenshotActive() || !state.multiTouchStart) return;
+        if (e.touches && e.touches.length >= 3) {
+          const c = getTouchCentroid(e.touches);
+          const dist = Math.hypot(c.x - state.multiTouchStart.x, c.y - state.multiTouchStart.y);
+          if (dist >= 28) {
+            state.multiTouchStart = null;
+            handleScreenshotAttempt("cử chỉ vuốt nhiều ngón tay chụp màn hình trên điện thoại");
+          }
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener("touchcancel", () => {
+        if (!isAntiScreenshotActive()) return;
+        const now = Date.now();
+        // Khi hệ điều hành Android chiếm quyền cử chỉ 3 ngón để chụp màn hình, trình duyệt nhận touchcancel ngay lập tức
+        if (state.multiTouchStart && (now - state.multiTouchStart.time < 1200)) {
+          state.multiTouchStart = null;
+          handleScreenshotAttempt("cử chỉ hệ thống vuốt 3 ngón chụp màn hình trên điện thoại");
+          return;
+        }
+        if (isMobileDevice() && (now - state.lastVolumeKeyAt < 1200)) {
+          handleScreenshotAttempt("phím cứng chụp màn hình trên điện thoại");
+        }
+      }, { passive: true, capture: true });
+
+      document.addEventListener("touchend", e => {
+        if (!e.touches || e.touches.length < 3) {
+          state.multiTouchStart = null;
+        }
+      }, { passive: true, capture: true });
 
       window.addEventListener("beforeprint", () => {
         if (isAntiScreenshotActive()) {
@@ -5220,9 +5318,10 @@ function doPost(e) {
       window.addEventListener("resize", () => {
         updateHeaderOffset();
         handleResizeCheck();
+        if (shouldShowWatermark()) refreshWatermark();
       });
 
-      // Hạn chế sao chép, chuột phải, kéo chọn và phím tắt gian lận trong khi đang làm bài
+      // Hạn chế sao chép, chọn chữ, chuột phải, kéo chọn và phím tắt gian lận trong khi đang làm bài
       const blockProtectedAction = (e, toastMsg) => {
         if (isProctoringActive() && !state.teacherOpen) {
           e.preventDefault();
@@ -5231,8 +5330,9 @@ function doPost(e) {
       };
       els.dashboard.addEventListener("copy", e => blockProtectedAction(e, "Không được sao chép nội dung khi đang làm bài."));
       els.dashboard.addEventListener("cut", e => blockProtectedAction(e, "Không được sao chép nội dung khi đang làm bài."));
-      els.dashboard.addEventListener("contextmenu", e => blockProtectedAction(e, "Chuột phải đã được tắt trong thời gian làm bài."));
+      els.dashboard.addEventListener("contextmenu", e => blockProtectedAction(e, "Chuột phải / nhấn giữ đã được tắt trong thời gian làm bài."));
       els.dashboard.addEventListener("dragstart", e => blockProtectedAction(e, ""));
+      els.dashboard.addEventListener("selectstart", e => blockProtectedAction(e, ""));
 
       // Phím Esc đóng hộp thoại giáo viên / xác nhận nộp (không đóng cảnh báo bắt buộc) & chặn phím tắt gian lận / chụp màn hình
       document.addEventListener("keydown", e => {
@@ -5248,6 +5348,12 @@ function doPost(e) {
             e.stopPropagation();
             handleScreenshotAttempt(shotReason);
             return;
+          }
+          // Ghi nhận phím âm lượng trên điện thoại (thường kết hợp phím Nguồn để chụp màn hình Android)
+          const keyLow = (e.key || "").toLowerCase();
+          if (isMobileDevice() && (keyLow === "audiovolumedown" || keyLow === "volumedown" || keyLow === "audiovolumeup" || keyLow === "volumeup")) {
+            state.lastVolumeKeyAt = Date.now();
+            showScreenshotShield("Phát hiện nhấn phím cứng trên điện thoại. Màn hình tạm che để chống chụp.", { tempMs: 1200 });
           }
           // Che màn đen dự phòng ngay khi nhấn giữ tổ hợp Win/Cmd + Shift trước khi hệ điều hành chiếm quyền chụp
           if ((e.key === "Shift" && e.metaKey) || (e.key === "Meta" && e.shiftKey)) {
